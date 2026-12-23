@@ -1,0 +1,37 @@
+
+name: Build app
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build unsigned IPA
+        run: |
+          APP=Payload/BikeDash.app
+          mkdir -p $APP
+          xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -parse-as-library Dash.swift -o $APP/BikeDash
+          cat > $APP/Info.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+          <key>CFBundleExecutable</key><string>BikeDash</string>
+          <key>CFBundleIdentifier</key><string>com.example.bikedash</string>
+          <key>CFBundleName</key><string>Bike Dash</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleShortVersionString</key><string>1.0</string>
+          <key>CFBundleVersion</key><string>1</string>
+          <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+          <key>MinimumOSVersion</key><string>16.0</string>
+          <key>UIDeviceFamily</key><array><integer>1</integer></array>
+          <key>UILaunchScreen</key><dict/>
+          <key>NSBluetoothAlwaysUsageDescription</key><string>Connects to your bike screen.</string>
+          <key>NSLocationWhenInUseUsageDescription</key><string>Shows your speed and the streets around you.</string>
+          <key>UIBackgroundModes</key><array><string>location</string><string>bluetooth-central</string></array>
+          </dict></plist>
+          EOF
+          zip -r BikeDash.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BikeDash
+          path: BikeDash.ipa
+ 
