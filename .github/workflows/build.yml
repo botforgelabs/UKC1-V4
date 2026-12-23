@@ -1,9 +1,8 @@
-
 name: Build app
 on: [push, workflow_dispatch]
 jobs:
   build:
-   runs-on: macos-26-intel
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
       - name: Build unsigned IPA
@@ -34,4 +33,3 @@ jobs:
         with:
           name: BikeDash
           path: BikeDash.ipa
- 
