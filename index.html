@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Bike Dash Control</title>
+<style>
+:root{color-scheme:dark;--bg:#000;--panel:#232a30;--ink:#fff;--cyan:#00e5ff;--go:#2bef6a}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.4 -apple-system,system-ui,sans-serif;padding:env(safe-area-inset-top) 16px 40px}
+h1{font-size:26px}h2{font-size:19px;margin-top:28px;color:var(--cyan)}
+label{display:block;background:var(--panel);border-radius:12px;padding:12px 14px;margin:8px 0}
+output{float:right;color:var(--cyan);font-weight:700}
+input[type=range]{width:100%;accent-color:var(--cyan)}
+input[type=checkbox]{float:right;width:24px;height:24px;accent-color:var(--go)}
+select,input[type=text]{width:100%;font-size:17px;padding:10px;margin-top:6px;border-radius:8px;border:0;background:#000;color:var(--ink)}
+button{width:100%;font-size:18px;font-weight:700;padding:14px;border:0;border-radius:12px;background:var(--go);color:#000}
+#status{color:var(--cyan)}
+</style>
+</head>
+<body>
+<h1>Bike dash</h1>
+<button id="connect">Connect Bluetooth</button>
+<p id="status">Not connected</p>
+
+<h2>Ride</h2>
+<label>Speed (km/h) <output>0</output><input type="range" data-k="S" min="0" max="99" value="0"></label>
+<label>Power (watts) <output>0</output><input type="range" data-k="W" min="0" max="3000" step="50" value="0"></label>
+<label>Battery (%) <output>80</output><input type="range" data-k="B" min="0" max="100" value="80"></label>
+<label>Mode<select data-k="M"><option value="1">Eco</option><option value="2">Sport</option><option value="3">Turbo</option></select></label>
+<label>Light <input type="checkbox" data-k="H"></label>
+<label>Cruise <input type="checkbox" data-k="C"></label>
+
+<h2>Settings</h2>
+<label>Units<select data-k="U"><option value="0">km/h</option><option value="1">mph</option></select></label>
+<label>Speed limit (km/h) <output>25</output><input type="range" data-k="L" min="15" max="60" step="5" value="25"></label>
+<label>Start<select data-k="K"><option value="1">Kick start</option><option value="0">Zero start</option></select></label>
+
+<h2>Notification</h2>
+<label>From<input type="text" id="from" maxlength="14" value="Sam"></label>
+<label>Message<input type="text" id="msg" maxlength="23" value="Where are you?"></label>
+<button id="send">Send notification</button>
+
+<script>
+let chr = null, busy = false;
+const queue = new Map();
+const $ = s => document.querySelector(s);
+const status = t => $('#status').textContent = t;
+
+// newest value for each setting wins, so sliders don't flood the Arduino
+function put(k, v) { queue.set(k, v); }
+
+setInterval(async () => {
+  if (!chr || busy || !queue.size) return;
+  const [k, v] = queue.entries().next().value;
+  queue.delete(k);
+  busy = true;
+  const bytes = new TextEncoder().encode(k + v + '\n');
+  try {
+    for (let i = 0; i < bytes.length; i += 20) await chr.writeValue(bytes.slice(i, i + 20));
+  } catch (e) { status('Send failed: ' + e.message); }
+  busy = false;
+}, 90);
+
+document.querySelectorAll('[data-k]').forEach(el => {
+  el.addEventListener('input', () => {
+    const v = el.type === 'checkbox' ? +el.checked : el.value;
+    if (el.type === 'range') el.parentNode.querySelector('output').textContent = v;
+    put(el.dataset.k, v);
+  });
+});
+
+const clean = s => s.replace(/[^ -~]|\|/g, '');
+$('#send').onclick = () => {
+  if (!chr) return status('Connect first');
+  put('N', clean($('#from').value) + '|' + clean($('#msg').value));
+};
+
+$('#connect').onclick = async () => {
+  if (!navigator.bluetooth) return status('Open this page in the Bluefy app');
+  try {
+    const device = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [0xFFE0] });
+    device.addEventListener('gattserverdisconnected', () => { chr = null; status('Disconnected'); });
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(0xFFE0);
+    chr = await service.getCharacteristic(0xFFE1);
+    status('Connected to ' + (device.name || 'module'));
+  } catch (e) { status('Could not connect: ' + e.message); }
+};
+</script>
+</body>
+</html>
