@@ -1,6 +1,7 @@
 import SwiftUI
 import CoreBluetooth
 import CoreLocation
+import CoreMotion
 import CallKit
 import Network
 
@@ -178,9 +179,9 @@ struct Grid {
     }
 }
 
-// Picks the streets around you and packs them for the screen. North is up: the Uno turns the map by itself.
+// Picks the streets around you and packs them for the screen. North is up: the Mega turns the map by itself.
 enum StreetMap {
-    static let maxPoints = 160          // same as MAXP in the Arduino sketch
+    static let maxPoints = 200          // same as MAXP in the Arduino sketch
     static let radius = 250.0           // steps from the middle to the furthest street
     static let reach = 740.0            // the same in metres
     static let near = 75.0              // steps you can see at the closest zoom, whichever way you turn
@@ -485,6 +486,11 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
     @Published var sentInfo = "Sent to screen: nothing yet"
 
     private let loc = CLLocationManager()
+    private let motion = CMMotionManager()
+    private var motionAt = 0.0
+    private var compass: Double?                    // what the compass says
+    private var course: Double?                     // the way you ride, says GPS
+    private var courseAt = Date.distantPast
     private let geo = CLGeocoder()
     private let calls = CXCallObserver()
     private var rang = Set<UUID>()
@@ -498,7 +504,7 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
     private var notes: [String] = []
     private var mapLines: [String] = []
     private var out = Data()
-    private var mapRest = Date.distantPast
+    private var mapTurn = false                     // map lines and other messages take turns
 
     private var tiles: [Tile: [Way]] = [:]
     private var loading = Set<Tile>()
@@ -507,15 +513,14 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
     private var sent = 0
     private var here: CLLocation?
     private var heading = 0.0
-    private var sentHeading = -99.0
+    private var sentFacing = ""
     private var grid: Grid?
     private var middle = Tile.Dot(x: 0, y: 0)       // the grid step in the middle of the map on the screen
     private var fresh = true                        // the screen has no map yet, or an unknown one
     private var stale = true                        // streets have changed since the last map
     private var building = false
-    private var hurry = false                       // first map: nothing is being drawn yet, so send it quickly
     private var first: [String] = []                // goes out before everything else
-    private var sentPlace = (x: 999, y: 999)
+    private var sentPlace = (x: 9999, y: 9999)
     private var sentPlaceAt = Date.distantPast
     private var drawnHeading = 0.0
     private var drawnAt = Date.distantPast
@@ -535,11 +540,19 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
         if modes.contains("location") { loc.allowsBackgroundLocationUpdates = true }   // keeps going with the phone locked
         loc.requestWhenInUseAuthorization()
         loc.startUpdatingLocation()
-        loc.headingFilter = 4
+        loc.headingFilter = 1
         loc.startUpdatingHeading()
+        // The gyroscope feels a turn at once. GPS only knows it a second later.
+        if motion.isDeviceMotionAvailable {
+            motion.deviceMotionUpdateInterval = 0.08
+            motion.startDeviceMotionUpdates(to: .main) { [weak self] m, _ in
+                if let m { self?.feel(m) }
+            }
+        }
         // .common keeps these going while you scroll or drag a slider
         RunLoop.main.add(Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in self?.flush() }, forMode: .common)
         RunLoop.main.add(Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.heartbeat() }, forMode: .common)
+        RunLoop.main.add(Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.place() }, forMode: .common)
     }
 
     func send(_ key: String, _ value: String) {
@@ -559,7 +572,7 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
         fresh = true
         first = []
         mapLines = []
-        queue["P"] = nil
+        queue["L"] = nil
         retryAt = .distantPast
     }
     func wake() { inbox?.start() }
@@ -570,13 +583,9 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
         if out.isEmpty {
             let text: String
             if !first.isEmpty { text = first.removeFirst() }
-            else if !notes.isEmpty && Date() > mapRest { text = notes.removeFirst(); mapRest = Date().addingTimeInterval(0.45) }
-            else if let item = queue.first { queue[item.key] = nil; text = item.key + item.value }
-            else if !mapLines.isEmpty && Date() > mapRest {
-                text = mapLines.removeFirst()
-                // the Uno can only keep 127 letters waiting while it draws, so leave gaps
-                mapRest = Date().addingTimeInterval(mapLines.isEmpty ? 0.6 : hurry ? 0 : 0.3)
-            }
+            else if !notes.isEmpty { text = notes.removeFirst() }
+            else if !mapLines.isEmpty && (mapTurn || queue.isEmpty) { text = mapLines.removeFirst(); mapTurn = false }
+            else if let item = queue.first { queue[item.key] = nil; text = item.key + item.value; mapTurn = true }
             else { return }
             out = Data((text + "\n").utf8)
             sent += 1
@@ -598,13 +607,12 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
         let ready = view.allSatisfy { tiles[$0] != nil } || (failing && view.contains { tiles[$0] != nil })
         guard pipe != nil else { return }
         send("D", facing)                              // again, in case one got lost
-        place(h)
         guard mapLines.isEmpty, first.isEmpty, !building, ready else { return }
         var turned = abs(heading - drawnHeading)
         if turned > 180 { turned = 360 - turned }
         let now = spot(h)
         let moved = hypot(Double(now.x - middle.x), Double(now.y - middle.y))
-        if fresh || stale || moved > 25 || turned > 30 || Date().timeIntervalSince(drawnAt) > 60 { redraw(h) }
+        if fresh || stale || moved > 25 || turned > 45 || Date().timeIntervalSince(drawnAt) > 60 { redraw(h) }
     }
 
     private var facing: String { String(((Int(heading.rounded()) % 360) + 360) % 360) }
@@ -616,18 +624,26 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
         return Tile.Dot(x: Int(p.0.rounded()), y: Int(p.1.rounded()))
     }
 
-    // Tells the screen where you are, so it can slide the map by itself.
-    private func place(_ h: CLLocation) {
-        guard pipe != nil, !fresh, grid != nil else { return }
-        let s = spot(h)
-        let x = s.x - middle.x, y = s.y - middle.y
-        if abs(x) > 250 || abs(y) > 250 { return }
+    // Tells the screen where you are, in quarter steps, so it can slide the map by itself. GPS comes once a second.
+    // In between, this works out where you must be by now from your speed and direction.
+    private func place() {
+        guard pipe != nil, !fresh, let g = grid, let h = here else { return }
+        var p = g.at(h.coordinate.latitude, h.coordinate.longitude)
+        let riding = h.speed > 1
+        if riding {
+            let late = min(max(Date().timeIntervalSince(h.timestamp), 0), 1.5)
+            let gone = h.speed * late * Grid.scale
+            p.0 += gone * sin(heading * .pi / 180)
+            p.1 -= gone * cos(heading * .pi / 180)
+        }
+        let x = Int(((p.0 - Double(middle.x)) * 4).rounded()), y = Int(((p.1 - Double(middle.y)) * 4).rounded())
+        if abs(x) > 1000 || abs(y) > 1000 { return }
         let moved = max(abs(x - sentPlace.x), abs(y - sentPlace.y))
-        // GPS wanders a little when you stand still, so ignore single steps then
-        if moved >= (h.speed > 1 ? 1 : 2) || Date().timeIntervalSince(sentPlaceAt) > 5 {
+        // GPS wanders a little when you stand still, so ignore small moves then
+        if moved >= (riding ? 1 : 8) || Date().timeIntervalSince(sentPlaceAt) > 5 {
             sentPlace = (x, y)
             sentPlaceAt = Date()
-            send("P", "\(x),\(y)")
+            send("L", "\(x),\(y)")
         }
     }
 
@@ -658,13 +674,12 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
         if abs(dx) > 250 || abs(dy) > 250 { fresh = true }
         // Z alone empties the screen's map. With numbers it says how far the grid moved, and the old streets stay.
         first = [fresh ? "Z" : "Z\(dx),\(dy)"]
-        hurry = fresh
         fresh = false
         middle = next
-        queue["P"] = nil
-        sentPlace = (999, 999)
+        queue["L"] = nil
+        sentPlace = (9999, 9999)
         mapLines = lines
-        if let h = here { place(h) }
+        place()
         mapInfo = lines.count < 2 ? "Map: no streets near you" : "Map: sent \(clock.string(from: Date())), \(count) streets loaded"
     }
 
@@ -731,8 +746,12 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
         guard let now = all.last else { return }
         here = now
         gpsInfo = "GPS: good to \(Int(max(now.horizontalAccuracy, 0))) m"
-        if now.course >= 0 && now.speed > 1.5 { face(now.course) }
-        place(now)
+        if now.course >= 0 && now.speed > 1.5 {
+            course = now.course
+            courseAt = Date()
+            if !motion.isDeviceMotionActive { face(now.course) }
+        }
+        place()
         if useGPS { send("S", String(Int((max(now.speed, 0) * 3.6).rounded()))) }
         if Date().timeIntervalSince(lastLookup) > 5 {
             lastLookup = Date()
@@ -745,13 +764,45 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
 
     // GPS knows which way you ride, but only while you move. When you are slow or stopped the compass takes over.
     func locationManager(_ m: CLLocationManager, didUpdateHeading h: CLHeading) {
-        guard useCompass, h.headingAccuracy >= 0, (here?.speed ?? 0) <= 1.5 else { return }
-        face(h.trueHeading >= 0 ? h.trueHeading : h.magneticHeading)
+        guard h.headingAccuracy >= 0 else { return }
+        let way = h.trueHeading >= 0 ? h.trueHeading : h.magneticHeading
+        compass = way
+        if !motion.isDeviceMotionActive && useCompass && (here?.speed ?? 0) <= 1.5 { face(way) }
+    }
+
+    // About 12 times a second: the gyroscope says how fast you turn, and GPS or the compass slowly corrects it.
+    private func feel(_ m: CMDeviceMotion) {
+        let dt = min(max(m.timestamp - motionAt, 0), 0.5)
+        motionAt = m.timestamp
+        let riding = (here?.speed ?? 0) > 1.5
+        guard riding || useCompass else { return }
+        // Turning around the line that points down, so it doesn't matter how the phone is held. Right is positive.
+        let g = m.gravity, r = m.rotationRate
+        let turning = (r.x * g.x + r.y * g.y + r.z * g.z) * 180 / .pi           // degrees a second
+        var now = heading
+        if abs(turning) > 1 { now += turning * dt }
+        var truth: Double?
+        var pull = 0.0
+        if riding {
+            // GPS is late, so don't trust it in the middle of a turn
+            if Date().timeIntervalSince(courseAt) < 1.5 && abs(turning) < 12 { truth = course; pull = 1.2 }
+        } else {
+            truth = compass
+            pull = 2.5
+        }
+        if let truth {
+            var off = (truth - now).truncatingRemainder(dividingBy: 360)
+            if off > 180 { off -= 360 }
+            if off < -180 { off += 360 }
+            now += abs(off) > 60 ? off : off * min(1, pull * dt)
+        }
+        face(now)
     }
 
     private func face(_ degrees: Double) {
-        heading = degrees
-        if abs(degrees - sentHeading) >= 3 { sentHeading = degrees; send("D", facing) }
+        heading = degrees.truncatingRemainder(dividingBy: 360)
+        if heading < 0 { heading += 360 }
+        if facing != sentFacing { sentFacing = facing; send("D", facing) }
     }
 
     // iOS says that a call is coming in, but not who it is
@@ -804,7 +855,7 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
         guard let c = s.characteristics?.first else { status = "Wrong device, pick another"; return }
         out = Data("\n".utf8)                            // clears any half-sent line
         queue.merge(state) { new, _ in new }
-        sentHeading = -99
+        sentFacing = ""
         resendMap()
         pipe = c
         connected = true
