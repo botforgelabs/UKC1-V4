@@ -162,35 +162,113 @@ struct Tile: Hashable {
     }
 }
 
-enum StreetMap {
-    static let maxPoints = 120          // same as MAXP in the Arduino sketch
-    // A bigger area than the screen shows, so the screen can zoom by itself.
-    static let you = (x: 240.0, y: 180.0)
-    static let size = (x: 479.0, y: 254.0)
-    static let scale = 0.45             // steps per metre
-    static let reach = 670.0            // metres from you to the furthest corner
+// A flat grid laid over the area you ride in, so a street always lands on the same grid step.
+struct Grid {
+    static let scale = 0.34             // steps per metre
+    let lat: Double, lon: Double, perLon: Double
 
-    // Everything turned so the way you are riding is up, like a game minimap.
-    static func messages(_ ways: [Way], lat: Double, lon: Double, heading: Double) -> [String] {
+    init(_ c: CLLocationCoordinate2D) {
+        lat = c.latitude
+        lon = c.longitude
+        perLon = 111_320 * cos(c.latitude * .pi / 180)
+    }
+    // steps east and south of the start of the grid
+    func at(_ la: Double, _ lo: Double) -> (Double, Double) {
+        return ((lo - lon) * perLon * Grid.scale, (lat - la) * 111_320 * Grid.scale)
+    }
+}
+
+// Picks the streets around you and packs them for the screen. North is up: the Uno turns the map by itself.
+enum StreetMap {
+    static let maxPoints = 160          // same as MAXP in the Arduino sketch
+    static let radius = 250.0           // steps from the middle to the furthest street
+    static let reach = 740.0            // the same in metres
+    static let near = 75.0              // steps you can see at the closest zoom, whichever way you turn
+
+    struct Line {
+        let kind: Int
+        var pts: [(Double, Double)]
+    }
+    struct Choice {
+        let line: Line
+        let dots: [(Double, Double)]    // the line again, with a dot at least every 6 steps
+        let tier: Int                   // 0 near you, 1 in view when zoomed out, 2 the rest
+        let score: Double
+    }
+
+    static func messages(_ ways: [Way], _ grid: Grid, _ middle: Tile.Dot, heading: Double) -> [String] {
         let turn = heading * .pi / 180
         let co = cos(turn), si = sin(turn)
-        let perLon = 111_320 * cos(lat * .pi / 180)
-        var pieces: [(score: Double, kind: Int, pts: [(Int, Int)])] = []
+        var all: [Choice] = []
+        for line in chain(cutOut(ways, grid, middle)) {
+            let dots = dotted(line.pts)
+            var closest = 1e9, seen = 0.0
+            for p in dots {
+                closest = min(closest, hypot(p.0, p.1))
+                let x = p.0 * co + p.1 * si
+                let y = p.1 * co - p.0 * si
+                if abs(x) <= 180 && y >= -135 && y <= 57 { seen += 6 }     // on the screen at the furthest zoom
+            }
+            let bonus: Double = line.kind == 1 ? 0 : line.kind == 3 ? 120 : 60
+            let tier = closest < near ? 0 : seen > 0 ? 1 : 2
+            all.append(Choice(line: line, dots: dots, tier: tier, score: closest - bonus - min(seen, 150) * 0.6))
+        }
+        all.sort { a, b in a.tier != b.tier ? a.tier < b.tier : a.score < b.score }
 
+        // Try to fit everything. If it doesn't fit, draw far-away bends more roughly and try again.
+        var codes: [String] = []
+        for slack in [1.0, 1.5, 2.0, 2.6] {
+            let (found, missed) = fit(all, slack)
+            codes = found
+            if missed == 0 { break }
+        }
+        var out: [String] = []
+        for i in stride(from: 0, to: codes.count, by: 10) {
+            let number = String(decoding: [UInt8(48 + i / 10)], as: UTF8.self)     // so a lost line can be noticed
+            out.append("Q" + number + codes[i..<min(i + 10, codes.count)].joined())
+        }
+        return out + ["Y"]
+    }
+
+    static func fit(_ all: [Choice], _ slack: Double) -> (codes: [String], missed: Int) {
+        var drawn = Set<Tile.Dot>(), codes: [String] = [], missed = 0
+        func cell(_ p: (Double, Double)) -> Tile.Dot {
+            return Tile.Dot(x: Int((p.0 / 4).rounded()), y: Int((p.1 / 4).rounded()))
+        }
+        for c in all {
+            // skip a street that would be drawn on top of another one, like the other side of a wide road
+            var fresh = 0
+            for p in c.dots {
+                let q = cell(p)
+                var hit = false
+                for dx in -1...1 {
+                    for dy in -1...1 where drawn.contains(Tile.Dot(x: q.x + dx, y: q.y + dy)) { hit = true }
+                }
+                if !hit { fresh += 1 }
+            }
+            if fresh * 4 <= c.dots.count || (fresh < 3 && c.tier > 0) { continue }
+            guard let pts = tidy(c.line.pts, slack) else { continue }
+            if codes.count + pts.count > maxPoints {
+                if c.tier < 2 { missed += 1 }
+                continue
+            }
+            for (i, p) in pts.enumerated() { codes.append(code(p.0 + 256, p.1 + 256, c.line.kind, i == 0)) }
+            for p in c.dots { drawn.insert(cell(p)) }
+        }
+        return (codes, missed)
+    }
+
+    // the parts of the streets inside the circle, counted from the middle
+    static func cutOut(_ ways: [Way], _ grid: Grid, _ middle: Tile.Dot) -> [Line] {
+        var out: [Line] = []
         for way in ways {
-            var xy: [(Double, Double)] = []
-            for p in way.pts {
-                let east = (p.1 - lon) * perLon * scale
-                let north = (p.0 - lat) * 111_320 * scale
-                xy.append((you.x + east * co - north * si, you.y - east * si - north * co))
+            let xy: [(Double, Double)] = way.pts.map { p in
+                let g = grid.at(p.0, p.1)
+                return (g.0 - Double(middle.x), g.1 - Double(middle.y))
             }
             var run: [(Double, Double)] = []
             func finish() {
-                if let piece = tidy(run) {
-                    let near = run.map { hypot($0.0 - you.x, $0.1 - you.y) }.min() ?? 0
-                    let bonus: Double = way.kind == 1 ? 0 : 120
-                    pieces.append((near - bonus, way.kind, piece))
-                }
+                if run.count > 1 { out.append(Line(kind: way.kind, pts: run)) }
                 run = []
             }
             for (a, b) in zip(xy, xy.dropFirst()) {
@@ -201,35 +279,83 @@ enum StreetMap {
             }
             finish()
         }
-
-        var codes: [String] = []
-        for piece in pieces.sorted(by: { $0.score < $1.score }) where codes.count + piece.pts.count <= maxPoints {
-            for (i, p) in piece.pts.enumerated() { codes.append(code(p.0, p.1, piece.kind, i == 0)) }
-        }
-        if codes.isEmpty { return [] }
-        var lines = ["Z\(Int(heading) % 360)"]       // which way this map faces
-        for i in stride(from: 0, to: codes.count, by: 10) {
-            lines.append("R" + codes[i..<min(i + 10, codes.count)].joined())
-        }
-        return lines + ["Y"]
+        return out
     }
 
-    // the part of a line that is on the map, and whether it runs off the edge
+    // the part of a line that is inside the circle, and whether it runs out of it
     static func clip(_ a: (Double, Double), _ b: (Double, Double)) -> ((Double, Double), (Double, Double), leaves: Bool)? {
         let dx = b.0 - a.0, dy = b.1 - a.1
-        var t0 = 0.0, t1 = 1.0
-        let edges: [(Double, Double)] = [(-dx, a.0), (dx, size.x - a.0), (-dy, a.1), (dy, size.y - a.1)]
-        for (p, q) in edges {
-            if p == 0 { if q < 0 { return nil } }
-            else if p < 0 { t0 = max(t0, q / p) }
-            else { t1 = min(t1, q / p) }
-        }
+        let long = dx * dx + dy * dy
+        if long == 0 { return nil }
+        let along = a.0 * dx + a.1 * dy
+        let from = a.0 * a.0 + a.1 * a.1 - radius * radius
+        let d = along * along - long * from
+        if d <= 0 { return nil }
+        let root = d.squareRoot()
+        let t0 = max(0, (-along - root) / long), t1 = min(1, (-along + root) / long)
         if t0 >= t1 { return nil }
         return ((a.0 + t0 * dx, a.1 + t0 * dy), (a.0 + t1 * dx, a.1 + t1 * dy), leaves: t1 < 1)
     }
 
-    // drop points that don't change the shape
-    static func tidy(_ run: [(Double, Double)]) -> [(Int, Int)]? {
+    // Join streets that meet and carry on in much the same direction. Fewer, longer lines need fewer points.
+    static func chain(_ lines: [Line]) -> [Line] {
+        func key(_ p: (Double, Double)) -> Tile.Dot {
+            return Tile.Dot(x: Int((p.0 * 4).rounded()), y: Int((p.1 * 4).rounded()))
+        }
+        func direction(_ a: (Double, Double), _ b: (Double, Double)) -> (Double, Double) {
+            let long = max(hypot(b.0 - a.0, b.1 - a.1), 0.000001)
+            return ((b.0 - a.0) / long, (b.1 - a.1) / long)
+        }
+        var ends: [Tile.Dot: [Int]] = [:]
+        for (i, l) in lines.enumerated() {
+            ends[key(l.pts[0]), default: []].append(i)
+            ends[key(l.pts[l.pts.count - 1]), default: []].append(i)
+        }
+        var used = [Bool](repeating: false, count: lines.count)
+
+        func grow(_ start: [(Double, Double)], _ kind: Int) -> [(Double, Double)] {
+            var line = start
+            while true {
+                let end = line[line.count - 1]
+                let d = direction(line[line.count - 2], end)
+                var best = 0.5, pick = -1
+                var more: [(Double, Double)] = []
+                for j in ends[key(end)] ?? [] where !used[j] && lines[j].kind == kind {
+                    let other = lines[j].pts
+                    let next = key(other[0]) == key(end) ? other : Array(other.reversed())
+                    let g = direction(next[0], next[1])
+                    let same = d.0 * g.0 + d.1 * g.1
+                    if same > best { best = same; pick = j; more = next }
+                }
+                if pick < 0 { return line }
+                used[pick] = true
+                line += more.dropFirst()
+            }
+        }
+
+        var out: [Line] = []
+        for i in lines.indices where !used[i] {
+            used[i] = true
+            let forward = grow(lines[i].pts, lines[i].kind)
+            out.append(Line(kind: lines[i].kind, pts: grow(Array(forward.reversed()), lines[i].kind)))
+        }
+        return out
+    }
+
+    static func dotted(_ pts: [(Double, Double)]) -> [(Double, Double)] {
+        var out: [(Double, Double)] = []
+        for (a, b) in zip(pts, pts.dropFirst()) {
+            let n = max(1, Int((hypot(b.0 - a.0, b.1 - a.1) / 6).rounded(.up)))
+            for j in 0...n {
+                let t = Double(j) / Double(n)
+                out.append((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+            }
+        }
+        return out
+    }
+
+    // drop points that don't change the shape. Far away, a bit more change is allowed (slack).
+    static func tidy(_ run: [(Double, Double)], _ slack: Double) -> [(Int, Int)]? {
         guard run.count > 1 else { return nil }
         var keep = Set([0, run.count - 1])
         var jobs = [(0, run.count - 1)]
@@ -240,11 +366,16 @@ enum StreetMap {
             var worst = 0.0, at = i
             for k in (i + 1)..<j {
                 let p = run[k]
-                let off = long < 0.5 ? hypot(p.0 - a.0, p.1 - a.1)
-                    : abs((b.0 - a.0) * (a.1 - p.1) - (a.0 - p.0) * (b.1 - a.1)) / long
+                var off = hypot(p.0 - a.0, p.1 - a.1)
+                if long >= 0.5 {
+                    let area = (b.0 - a.0) * (a.1 - p.1) - (a.0 - p.0) * (b.1 - a.1)
+                    off = abs(area) / long
+                }
+                let away = max(0, hypot(p.0, p.1) - near)
+                off /= min(slack, 1 + away / 40 * (slack - 1))
                 if off > worst { worst = off; at = k }
             }
-            if worst > 1.1 { keep.insert(at); jobs.append((i, at)); jobs.append((at, j)) }
+            if worst > 1 { keep.insert(at); jobs.append((i, at)); jobs.append((at, j)) }
         }
         var out: [(Int, Int)] = []
         for k in keep.sorted() {
@@ -255,13 +386,15 @@ enum StreetMap {
         return out.count > 1 ? out : nil
     }
 
-    // one point = 4 letters, with a small check so the Arduino can skip damaged ones
+    // one point = 4 letters, with a small check so the Arduino can skip damaged ones. x and y are 0 to 511.
     static func code(_ x: Int, _ y: Int, _ kind: Int, _ start: Bool) -> String {
-        let flags = (x >> 8) | kind << 1 | (start ? 8 : 0)
-        let bits = (x & 255) | y << 8 | flags << 16
-        let a = bits & 63, b = bits >> 6 & 63, c = bits >> 12 & 63, top = bits >> 18 & 3
-        let check = (a + b * 3 + c * 5 + top * 7) & 15
-        return String(decoding: [a, b, c, top | check << 2].map { UInt8($0 + 48) }, as: UTF8.self)
+        let a = x & 63
+        let b = (x >> 6) & 7 | (y & 7) << 3
+        let c = (y >> 3) & 63
+        let d = kind | (start ? 4 : 0)
+        let check = (a + b * 3 + c * 5 + d * 7) & 7
+        let four: [Int] = [a, b, c, d | check << 3]
+        return String(decoding: four.map { UInt8($0 + 48) }, as: UTF8.self)
     }
 }
 
@@ -375,7 +508,15 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
     private var here: CLLocation?
     private var heading = 0.0
     private var sentHeading = -99.0
-    private var drawn: CLLocation?
+    private var grid: Grid?
+    private var middle = Tile.Dot(x: 0, y: 0)       // the grid step in the middle of the map on the screen
+    private var fresh = true                        // the screen has no map yet, or an unknown one
+    private var stale = true                        // streets have changed since the last map
+    private var building = false
+    private var hurry = false                       // first map: nothing is being drawn yet, so send it quickly
+    private var first: [String] = []                // goes out before everything else
+    private var sentPlace = (x: 999, y: 999)
+    private var sentPlaceAt = Date.distantPast
     private var drawnHeading = 0.0
     private var drawnAt = Date.distantPast
     private var lastLookup = Date.distantPast
@@ -414,7 +555,13 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
         if notes.count > 3 { notes.removeFirst() }
     }
 
-    func resendMap() { drawn = nil; mapLines = []; retryAt = .distantPast }
+    func resendMap() {
+        fresh = true
+        first = []
+        mapLines = []
+        queue["P"] = nil
+        retryAt = .distantPast
+    }
     func wake() { inbox?.start() }
 
     // The module only manages 960 letters a second, so send small steady pieces.
@@ -422,11 +569,13 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
         guard let d = device, let c = pipe else { return }
         if out.isEmpty {
             let text: String
-            if !notes.isEmpty { text = notes.removeFirst() }
+            if !first.isEmpty { text = first.removeFirst() }
+            else if !notes.isEmpty && Date() > mapRest { text = notes.removeFirst(); mapRest = Date().addingTimeInterval(0.45) }
             else if let item = queue.first { queue[item.key] = nil; text = item.key + item.value }
             else if !mapLines.isEmpty && Date() > mapRest {
                 text = mapLines.removeFirst()
-                if mapLines.isEmpty { mapRest = Date().addingTimeInterval(0.6) }   // time to draw
+                // the Uno can only keep 127 letters waiting while it draws, so leave gaps
+                mapRest = Date().addingTimeInterval(mapLines.isEmpty ? 0.6 : hurry ? 0 : 0.3)
             }
             else { return }
             out = Data((text + "\n").utf8)
@@ -447,20 +596,76 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
         // wait for every square you can see, so the map never arrives in halves
         let view = Tile.near(h.coordinate.latitude, h.coordinate.longitude, metres: StreetMap.reach)
         let ready = view.allSatisfy { tiles[$0] != nil } || (failing && view.contains { tiles[$0] != nil })
-        guard pipe != nil, mapLines.isEmpty, ready else { return }
+        guard pipe != nil else { return }
+        send("D", facing)                              // again, in case one got lost
+        place(h)
+        guard mapLines.isEmpty, first.isEmpty, !building, ready else { return }
         var turned = abs(heading - drawnHeading)
         if turned > 180 { turned = 360 - turned }
-        if drawn == nil || h.distance(from: drawn!) > 8 || turned > 12 || Date().timeIntervalSince(drawnAt) > 30 { redraw(h) }
+        let now = spot(h)
+        let moved = hypot(Double(now.x - middle.x), Double(now.y - middle.y))
+        if fresh || stale || moved > 25 || turned > 30 || Date().timeIntervalSince(drawnAt) > 60 { redraw(h) }
+    }
+
+    private var facing: String { String(((Int(heading.rounded()) % 360) + 360) % 360) }
+
+    // the grid step you are on
+    private func spot(_ h: CLLocation) -> Tile.Dot {
+        guard let g = grid else { return middle }
+        let p = g.at(h.coordinate.latitude, h.coordinate.longitude)
+        return Tile.Dot(x: Int(p.0.rounded()), y: Int(p.1.rounded()))
+    }
+
+    // Tells the screen where you are, so it can slide the map by itself.
+    private func place(_ h: CLLocation) {
+        guard pipe != nil, !fresh, grid != nil else { return }
+        let s = spot(h)
+        let x = s.x - middle.x, y = s.y - middle.y
+        if abs(x) > 250 || abs(y) > 250 { return }
+        let moved = max(abs(x - sentPlace.x), abs(y - sentPlace.y))
+        // GPS wanders a little when you stand still, so ignore single steps then
+        if moved >= (h.speed > 1 ? 1 : 2) || Date().timeIntervalSince(sentPlaceAt) > 5 {
+            sentPlace = (x, y)
+            sentPlaceAt = Date()
+            send("P", "\(x),\(y)")
+        }
     }
 
     private func redraw(_ h: CLLocation) {
-        drawn = h
+        building = true
+        stale = false
         drawnAt = Date()
         drawnHeading = heading
+        // a new grid after about 20 km, because the earth is not flat
+        if let g = grid {
+            let p = g.at(h.coordinate.latitude, h.coordinate.longitude)
+            if hypot(p.0, p.1) > 7000 { grid = nil; fresh = true }
+        }
+        let g = grid ?? Grid(h.coordinate)
+        grid = g
+        let next = spot(h), facingNow = heading
         let ways = tiles.values.flatMap { $0 }
-        mapLines = StreetMap.messages(ways, lat: h.coordinate.latitude, lon: h.coordinate.longitude,
-                                      heading: heading)
-        mapInfo = mapLines.isEmpty ? "Map: no streets near you" : "Map: sent \(clock.string(from: Date())), \(ways.count) streets loaded"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let lines = StreetMap.messages(ways, g, next, heading: facingNow)
+            DispatchQueue.main.async { self?.deliver(lines, next, ways.count) }
+        }
+    }
+
+    private func deliver(_ lines: [String], _ next: Tile.Dot, _ count: Int) {
+        building = false
+        guard pipe != nil else { return }
+        let dx = next.x - middle.x, dy = next.y - middle.y
+        if abs(dx) > 250 || abs(dy) > 250 { fresh = true }
+        // Z alone empties the screen's map. With numbers it says how far the grid moved, and the old streets stay.
+        first = [fresh ? "Z" : "Z\(dx),\(dy)"]
+        hurry = fresh
+        fresh = false
+        middle = next
+        queue["P"] = nil
+        sentPlace = (999, 999)
+        mapLines = lines
+        if let h = here { place(h) }
+        mapInfo = lines.count < 2 ? "Map: no streets near you" : "Map: sent \(clock.string(from: Date())), \(count) streets loaded"
     }
 
     // Real streets: OpenStreetMap data from OpenFreeMap. Each square is kept on the phone, so it only downloads once.
@@ -509,7 +714,7 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
         loading.remove(tile)
         tiles[tile] = ways
         if loading.isEmpty { failing = false }
-        if let h = here, Tile.near(h.coordinate.latitude, h.coordinate.longitude, metres: StreetMap.reach).contains(tile) { drawn = nil }
+        if let h = here, Tile.near(h.coordinate.latitude, h.coordinate.longitude, metres: StreetMap.reach).contains(tile) { stale = true }
         mapInfo = "Map: \(tiles.values.reduce(0) { $0 + $1.count }) streets loaded"
     }
 
@@ -527,6 +732,7 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
         here = now
         gpsInfo = "GPS: good to \(Int(max(now.horizontalAccuracy, 0))) m"
         if now.course >= 0 && now.speed > 1.5 { face(now.course) }
+        place(now)
         if useGPS { send("S", String(Int((max(now.speed, 0) * 3.6).rounded()))) }
         if Date().timeIntervalSince(lastLookup) > 5 {
             lastLookup = Date()
@@ -545,7 +751,7 @@ final class Bike: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeriph
 
     private func face(_ degrees: Double) {
         heading = degrees
-        if abs(degrees - sentHeading) >= 3 { sentHeading = degrees; send("D", String(Int(degrees) % 360)) }
+        if abs(degrees - sentHeading) >= 3 { sentHeading = degrees; send("D", facing) }
     }
 
     // iOS says that a call is coming in, but not who it is
