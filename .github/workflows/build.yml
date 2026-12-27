@@ -25,6 +25,7 @@ jobs:
           <key>UILaunchScreen</key><dict/>
           <key>NSBluetoothAlwaysUsageDescription</key><string>Connects to your bike screen.</string>
           <key>NSLocationWhenInUseUsageDescription</key><string>Shows your speed and the streets around you.</string>
+          <key>NSMotionUsageDescription</key><string>Feels when you turn, so the map can follow at once.</string>
           <key>UIBackgroundModes</key><array><string>location</string><string>bluetooth-central</string></array>
           </dict></plist>
           EOF
